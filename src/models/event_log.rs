@@ -1,5 +1,5 @@
 use crate::models::{Case, Trace};
-use std::collections::{HashMap};
+use std::collections::{HashMap, HashSet};
 
 // Minimal required implementation of an event log.
 #[derive(Debug, Default)]
@@ -15,5 +15,15 @@ impl EventLog {
             *variants.entry(&case.trace).or_default() += 1;
         }
         variants
+    }
+
+    pub fn directly_follows_relations(&self) -> HashSet<(u32, u32)> {
+        let mut relations = HashSet::new();
+
+        for (trace, _count) in self.variants() {
+            relations.extend(trace.directly_follows());
+        }
+
+        relations
     }
 }
