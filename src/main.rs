@@ -3,6 +3,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod models;
 use models::ActivityDictionary;
 
+type ActivityLabel = str;
+type ActivityId = u32;
+type TraceId = u32;
+type Trace = Vec<ActivityId>;
+type Place = (BTreeSet<ActivityId>, BTreeSet<ActivityId>);
+type Relation = (ActivityId, ActivityId);
+type PlaceId = usize;
+type InputArc = (ActivityId, PlaceId);
+type OutputArc = (PlaceId, ActivityId);
+
 fn main() {
     // # ETL stage
     let activity_dict = ActivityDictionary::from_activities(&["a", "b", "c", "d", "e", "f"]);
@@ -36,23 +46,24 @@ fn main() {
 
     // raw_event_log.sort.by_first_value
 
-    let traces = collect_traces(&raw_event_log, &activity_dict);
+    let traces: Vec<Trace> = collect_traces(&raw_event_log, &activity_dict);
 
     // # Discovery Stage
 
-    let variants = get_variants(&traces);
+    let variants: HashMap<&Trace, usize> = get_variants(&traces);
 
     let (initial_place, final_place) = get_initial_and_final_places(variants.keys());
 
-    let activities = get_sorted_activity_set(variants.keys());
+    let activities: Vec<ActivityId> = get_sorted_activity_set(variants.keys());
 
-    let directly_follows = get_directly_follows_relations(variants.keys());
+    let directly_follows: HashSet<Relation> = get_directly_follows_relations(variants.keys());
 
     let (causal, conflict, _parallel) = classify_activity_relations(&activities, &directly_follows);
 
-    let place_candidates = generate_place_candidates(&activities, &causal, &conflict);
+    let place_candidates: HashSet<Place> =
+        generate_place_candidates(&activities, &causal, &conflict);
 
-    let mut places = find_maximal_places(&place_candidates);
+    let mut places: Vec<Place> = find_maximal_places(&place_candidates);
 
     places.push(initial_place);
     places.push(final_place);
@@ -101,38 +112,27 @@ fn main() {
 }
 
 fn generate_arcs<'a>(
-    places: impl Iterator<Item = &'a (BTreeSet<u32>, BTreeSet<u32>)>,
-) -> (Vec<(u32, usize)>, Vec<(usize, u32)>) {
-    let mut arcs_t_to_p = Vec::new();
-    let mut arcs_p_to_t = Vec::new();
+    places: impl Iterator<Item = &'a Place>,
+) -> (BTreeSet<InputArc>, BTreeSet<OutputArc>) {
+    let mut arcs_t_to_p = BTreeSet::new();
+    let mut arcs_p_to_t = BTreeSet::new();
 
     for (place_idx, (inputs, outputs)) in places.enumerate() {
         for &transition in inputs {
-            arcs_t_to_p.push((transition, place_idx));
+            arcs_t_to_p.insert((transition, place_idx));
         }
 
         for &transition in outputs {
-            arcs_p_to_t.push((place_idx, transition));
+            arcs_p_to_t.insert((place_idx, transition));
         }
     }
-
-    arcs_t_to_p.sort_unstable();
-    arcs_t_to_p.dedup();
-
-    arcs_p_to_t.sort_unstable();
-    arcs_p_to_t.dedup();
 
     (arcs_t_to_p, arcs_p_to_t)
 }
 
-fn get_initial_and_final_places<T>(
-    traces: impl Iterator<Item = T>,
-) -> (
-    (BTreeSet<u32>, BTreeSet<u32>),
-    (BTreeSet<u32>, BTreeSet<u32>),
-)
+fn get_initial_and_final_places<T>(traces: impl Iterator<Item = T>) -> (Place, Place)
 where
-    T: AsRef<[u32]>,
+    T: AsRef<[ActivityId]>,
 {
     let (initial_transitions, final_transitions) = get_initial_and_final_transitions(traces);
 
@@ -144,9 +144,9 @@ where
 
 fn get_initial_and_final_transitions<T>(
     traces: impl Iterator<Item = T>,
-) -> (BTreeSet<u32>, BTreeSet<u32>)
+) -> (BTreeSet<ActivityId>, BTreeSet<ActivityId>)
 where
-    T: AsRef<[u32]>,
+    T: AsRef<[ActivityId]>,
 {
     let mut initial_transitions = BTreeSet::new();
     let mut final_transitions = BTreeSet::new();
@@ -166,10 +166,8 @@ where
     (initial_transitions, final_transitions)
 }
 
-fn find_maximal_places(
-    place_candidates: &HashSet<(BTreeSet<u32>, BTreeSet<u32>)>,
-) -> Vec<(BTreeSet<u32>, BTreeSet<u32>)> {
-    let mut places = Vec::new();
+fn find_maximal_places(place_candidates: &HashSet<Place>) -> Vec<Place> {
+    let mut places: Vec<Place> = Vec::new();
 
     for candidate in place_candidates {
         let (a, b) = candidate;
@@ -198,11 +196,11 @@ fn find_maximal_places(
 }
 
 fn generate_place_candidates(
-    activities: &[u32],
-    causal: &HashSet<(u32, u32)>,
-    conflict: &HashSet<(u32, u32)>,
-) -> HashSet<(BTreeSet<u32>, BTreeSet<u32>)> {
-    let mut place_candidates = get_initial_place_candidates(causal);
+    activities: &[ActivityId],
+    causal: &HashSet<Relation>,
+    conflict: &HashSet<Relation>,
+) -> HashSet<Place> {
+    let mut place_candidates: HashSet<Place> = get_initial_place_candidates(causal);
 
     let mut changed = true;
     while changed {
@@ -221,10 +219,8 @@ fn generate_place_candidates(
     place_candidates
 }
 
-fn get_initial_place_candidates(
-    causal: &HashSet<(u32, u32)>,
-) -> HashSet<(BTreeSet<u32>, BTreeSet<u32>)> {
-    let mut place_candidates = HashSet::new();
+fn get_initial_place_candidates(causal: &HashSet<Relation>) -> HashSet<Place> {
+    let mut place_candidates: HashSet<Place> = HashSet::new();
 
     for &(a, b) in causal {
         place_candidates.insert(([a].into(), [b].into()));
@@ -233,13 +229,14 @@ fn get_initial_place_candidates(
     place_candidates
 }
 
+// NOTE: `clone()` may be very problematic for large amount of allocations
 fn generate_place_candidate_extensions(
-    place_candidates: &HashSet<(BTreeSet<u32>, BTreeSet<u32>)>,
-    activities: &[u32],
-    causal: &HashSet<(u32, u32)>,
-    conflict: &HashSet<(u32, u32)>,
-) -> Vec<(BTreeSet<u32>, BTreeSet<u32>)> {
-    let mut new_pairs = Vec::new();
+    place_candidates: &HashSet<Place>,
+    activities: &[ActivityId],
+    causal: &HashSet<Relation>,
+    conflict: &HashSet<Relation>,
+) -> Vec<Place> {
+    let mut new_pairs: Vec<Place> = Vec::new();
 
     for (a_set, b_set) in place_candidates {
         for &activity in activities {
@@ -277,11 +274,11 @@ fn generate_place_candidate_extensions(
 }
 
 fn is_valid_left_extension(
-    x: u32,
-    a_set: &BTreeSet<u32>,
-    b_set: &BTreeSet<u32>,
-    causal: &HashSet<(u32, u32)>,
-    conflict: &HashSet<(u32, u32)>,
+    x: ActivityId,
+    a_set: &BTreeSet<ActivityId>,
+    b_set: &BTreeSet<ActivityId>,
+    causal: &HashSet<Relation>,
+    conflict: &HashSet<Relation>,
 ) -> bool {
     let is_internal_conflict = a_set.iter().all(|&a| conflict.contains(&(x, a)));
 
@@ -291,11 +288,11 @@ fn is_valid_left_extension(
 }
 
 fn is_valid_right_extension(
-    x: u32,
-    a_set: &BTreeSet<u32>,
-    b_set: &BTreeSet<u32>,
-    causal: &HashSet<(u32, u32)>,
-    conflict: &HashSet<(u32, u32)>,
+    x: ActivityId,
+    a_set: &BTreeSet<ActivityId>,
+    b_set: &BTreeSet<ActivityId>,
+    causal: &HashSet<Relation>,
+    conflict: &HashSet<Relation>,
 ) -> bool {
     let is_internal_conflict = b_set.iter().all(|&a| conflict.contains(&(x, a)));
 
@@ -304,20 +301,16 @@ fn is_valid_right_extension(
     is_internal_conflict && is_connected_from_a
 }
 
-// Alternatively, something about footprint matrix
+// NOTE: Alternatively, something about footprint matrix, e.g., adjacency matrix.
 fn classify_activity_relations(
-    activities: &[u32],
-    directly_follows: &HashSet<(u32, u32)>,
-) -> (
-    HashSet<(u32, u32)>,
-    HashSet<(u32, u32)>,
-    HashSet<(u32, u32)>,
-) {
-    let mut causal = HashSet::new();
+    activities: &[ActivityId],
+    directly_follows: &HashSet<Relation>,
+) -> (HashSet<Relation>, HashSet<Relation>, HashSet<Relation>) {
+    let mut causal: HashSet<Relation> = HashSet::new();
     // Both might be transformed into boolean index matricies,
     // but will require strict indicies control.
-    let mut conflict = HashSet::new();
-    let mut parallel = HashSet::new();
+    let mut conflict: HashSet<Relation> = HashSet::new();
+    let mut parallel: HashSet<Relation> = HashSet::new();
 
     let n = activities.len();
 
@@ -351,11 +344,11 @@ fn classify_activity_relations(
     (causal, conflict, parallel)
 }
 
-fn get_directly_follows_relations<'a, T>(traces: impl Iterator<Item = T>) -> HashSet<(u32, u32)>
+fn get_directly_follows_relations<'a, T>(traces: impl Iterator<Item = T>) -> HashSet<Relation>
 where
-    T: AsRef<[u32]>,
+    T: AsRef<[ActivityId]>,
 {
-    let mut directly_follows = HashSet::new();
+    let mut directly_follows: HashSet<Relation> = HashSet::new();
     for trace in traces {
         directly_follows.extend(
             trace
@@ -367,11 +360,11 @@ where
     directly_follows
 }
 
-fn get_sorted_activity_set<'a, T>(traces: impl Iterator<Item = T>) -> Vec<u32>
+fn get_sorted_activity_set<'a, T>(traces: impl Iterator<Item = T>) -> Vec<ActivityId>
 where
-    T: AsRef<[u32]>,
+    T: AsRef<[ActivityId]>,
 {
-    let mut activities = Vec::new();
+    let mut activities: Vec<ActivityId> = Vec::new();
 
     for trace in traces {
         activities.extend_from_slice(trace.as_ref());
@@ -383,8 +376,8 @@ where
     activities
 }
 
-fn get_variants(traces: &Vec<Vec<u32>>) -> HashMap<&Vec<u32>, usize> {
-    let mut variants: HashMap<&Vec<u32>, usize> = HashMap::new();
+fn get_variants(traces: &[Trace]) -> HashMap<&Trace, usize> {
+    let mut variants: HashMap<&Trace, usize> = HashMap::new();
     for trace in traces {
         *variants.entry(&trace).or_default() += 1;
     }
@@ -392,15 +385,21 @@ fn get_variants(traces: &Vec<Vec<u32>>) -> HashMap<&Vec<u32>, usize> {
 }
 
 fn collect_traces(
-    raw_event_log: &[(u32, &str)],
+    raw_event_log: &[(TraceId, &str)],
     activity_dict: &ActivityDictionary,
-) -> Vec<Vec<u32>> {
-    let mut grouped_cases: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+) -> Vec<Trace> {
+    let mut grouped_traces: BTreeMap<u32, Trace> = BTreeMap::new();
     for &(trace_id, activity_label) in raw_event_log {
         let Some(activity_id) = activity_dict.get_id(activity_label) else {
             continue;
         };
-        grouped_cases.entry(trace_id).or_default().push(activity_id);
+        grouped_traces
+            .entry(trace_id)
+            .or_default()
+            .push(activity_id);
     }
-    grouped_cases.into_iter().map(|(_k, trace)| trace).collect()
+    grouped_traces
+        .into_iter()
+        .map(|(_k, trace)| trace)
+        .collect()
 }
