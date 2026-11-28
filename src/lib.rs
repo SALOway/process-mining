@@ -4,8 +4,10 @@
 //!
 //! - [`log`] — the analytical event log model (traces of events with attributes).
 //! - [`projection`] — derived, simplified views of a log that algorithms work on.
+//! - [`petri`] — the process model (labelled Petri net with markings).
 
 pub mod log;
+pub mod petri;
 pub mod projection;
 
 #[cfg(test)]
