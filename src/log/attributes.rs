@@ -5,30 +5,47 @@ use chrono::{DateTime, Utc};
 use thiserror::Error;
 use uuid::Uuid;
 
-/// Attribute key, e.g. `concept:name`.
-///
-/// A plain `String` for now; this alias is the single place to switch to
-/// interned keys later without touching the rest of the code.
+/// The key of an attribute, such as `concept:name` or `time:timestamp`.
+// A plain `String` for now; this alias is the single place to switch to
+// interned keys later without touching the rest of the code.
 pub type Key = String;
 
-/// Attribute value as defined by the XES standard (elementary values + `list`).
+/// The value of an attribute.
 ///
-/// `container` is intentionally absent: it is not part of the standard.
+/// The variants are the value types of the XES standard: six elementary types
+/// and lists. Date-times are stored in UTC.
+///
+/// Values serve as identities, for example of activities, so they implement
+/// [`Eq`] and [`Hash`]. Floats are compared by their bit pattern, which makes
+/// equality total: `NaN` equals `NaN`, but `0.0` does not equal `-0.0`. Values
+/// of different variants are never equal, so `Int(1)` differs from
+/// `String("1")`.
+///
+/// [`Display`](fmt::Display) writes a value as text: a date-time in RFC 3339, a
+/// list as `[key=value, ...]`.
 #[derive(Debug, Clone)]
 pub enum AttributeValue {
+    /// A text.
     String(String),
+    /// A point in time, in UTC.
     DateTime(DateTime<Utc>),
+    /// A 64-bit signed integer.
     Int(i64),
+    /// A 64-bit floating-point number.
     Float(f64),
+    /// A boolean.
     Bool(bool),
+    /// A universally unique identifier (UUID).
     Id(Uuid),
-    /// Ordered list of child attributes; unlike component attributes, keys may repeat.
+    /// The value of a list attribute: an ordered sequence of key-value pairs.
+    ///
+    /// Unlike the attributes of a component, the pairs may repeat keys. They are
+    /// the value of the attribute, not nested attributes that describe it; the
+    /// model has no place for nested attributes.
     List(Vec<(Key, AttributeValue)>),
 }
 
-// Equality and hashing are needed to use values as identities (e.g. activity
-// classes). Floats are compared by their bit pattern, which makes equality
-// total (`NaN == NaN`) at the price of `0.0 != -0.0`.
+// Floats are compared and hashed by their bit pattern, see the type's docs.
 impl PartialEq for AttributeValue {
     fn eq(&self, other: &Self) -> bool {
         use AttributeValue::*;
@@ -85,40 +102,79 @@ impl fmt::Display for AttributeValue {
     }
 }
 
-/// A key occurred twice within one component, which the XES standard forbids.
+/// The error returned when a key occurs more than once among the attributes of
+/// one component.
+///
+/// The XES standard forbids repeated keys. The error holds the repeated key.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("duplicate attribute key `{0}`")]
 pub struct DuplicateKey(pub Key);
 
-/// Attributes of one component (log, trace or event).
+/// The attributes of one component: a log, a trace or an event.
 ///
-/// Invariant: every key occurs at most once. The only way to construct a value
-/// is [`TryFrom`], which checks the invariant. Order is the order of the source.
+/// Each attribute is a key with a value, and each key occurs at most once. The
+/// attributes keep the order in which they were given.
 ///
-/// A vector with linear lookup is used on purpose: components usually carry a
-/// handful of attributes, where a linear scan is as fast as hashing and uses
-/// less memory. The field is private, so the representation can change later.
+/// `Attributes` are created with [`TryFrom`], which rejects repeated keys, or
+/// with [`Default`], which gives no attributes at all.
+///
+/// # Examples
+///
+/// ```
+/// use stezhka::log::{AttributeValue, Attributes};
+///
+/// let attributes = Attributes::try_from(vec![
+///     ("concept:name".to_string(), AttributeValue::String("Pay".into())),
+///     ("cost".to_string(), AttributeValue::Int(40)),
+/// ])?;
+/// assert_eq!(attributes.get("cost"), Some(&AttributeValue::Int(40)));
+/// assert_eq!(attributes.get("org:resource"), None);
+///
+/// let repeated = vec![
+///     ("cost".to_string(), AttributeValue::Int(40)),
+///     ("cost".to_string(), AttributeValue::Int(50)),
+/// ];
+/// assert!(Attributes::try_from(repeated).is_err());
+/// # Ok::<(), stezhka::log::DuplicateKey>(())
+/// ```
+// A vector with linear lookup: components carry a handful of attributes, where
+// a linear scan is as fast as hashing and uses less memory. `HashMap` would
+// iterate in a different order on every run, `BTreeMap` would lose the order of
+// the source (an export would not reproduce the input), and `IndexMap` costs
+// extra memory per event for no gain. The field is private, so the
+// representation can change.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Attributes(Vec<(Key, AttributeValue)>);
 
 impl Attributes {
+    /// Returns the value of the attribute with the given key, or `None` if there
+    /// is no such attribute.
     pub fn get(&self, key: &str) -> Option<&AttributeValue> {
         self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
+    /// Returns an iterator over the keys and values, in the order they were
+    /// given.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &AttributeValue)> {
         self.0.iter().map(|(k, v)| (k.as_str(), v))
     }
 
+    /// Returns the number of attributes.
     pub fn len(&self) -> usize {
         self.0.len()
     }
 
+    /// Returns `true` if there are no attributes.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }
 
+/// Creates attributes from key-value pairs, keeping their order.
+///
+/// # Errors
+///
+/// Returns [`DuplicateKey`] with the first key that occurs a second time.
 impl TryFrom<Vec<(Key, AttributeValue)>> for Attributes {
     type Error = DuplicateKey;
 

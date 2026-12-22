@@ -7,10 +7,10 @@
 
 use std::error::Error;
 
-use process_mining::alpha::discover;
-use process_mining::io::csv::{ColumnMapping, CsvImport, ValueKind};
-use process_mining::petri::{AcceptingPetriNet, PlaceId};
-use process_mining::projection::{ActivityKey, ProjectionParams};
+use stezhka::alpha::discover;
+use stezhka::io::csv::{ColumnMapping, CsvImport, ValueKind};
+use stezhka::petri::{AcceptingPetriNet, PlaceId};
+use stezhka::projection::{ActivityKey, ProjectionParams};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = std::env::args()
@@ -19,16 +19,16 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let import = CsvImport {
         columns: vec![
-            ColumnMapping::new("case_id", "case:id", ValueKind::String),
+            ColumnMapping::new("case_id", "trace:concept:name", ValueKind::String),
             ColumnMapping::new("activity_name", "concept:name", ValueKind::String),
-            ColumnMapping::new("timestamp", "time:order", ValueKind::Int),
+            ColumnMapping::new("timestamp", "timestamp", ValueKind::Int),
         ],
-        case_key: vec!["case:id".into()],
-        order_key: Some("time:order".into()),
+        case_key: vec!["trace:concept:name".into()],
+        order_key: Some("timestamp".into()),
     };
     let result = import.read_path(&path)?;
     for warning in &result.report.warnings {
-        eprintln!("warning: {warning:?}");
+        eprintln!("warning: {warning}");
     }
     println!(
         "{path}: {} traces, {} events",
@@ -47,9 +47,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn print_net(model: &AcceptingPetriNet) {
     let net = &model.net;
     let name = |p: PlaceId| {
-        if model.initial.0.contains_key(&p) {
+        if model.initial_marking.0.contains_key(&p) {
             "start".to_string()
-        } else if model.final_.0.contains_key(&p) {
+        } else if model.final_marking.0.contains_key(&p) {
             "end".to_string()
         } else {
             format!("p{}", p.0)

@@ -1,48 +1,101 @@
-//! CSV import: a full parse driven by explicit parameters.
+//! Import of event logs from CSV files.
 //!
-//! One row = one event. The analyst maps columns to attribute keys and types,
-//! names the case key (which rows form one trace) and optionally the order key
-//! (how events are ordered inside a trace). Traces appear in order of first
-//! occurrence of their case in the file; events are stable-sorted by the order
-//! key, so equal values keep the file order.
+//! The file is a table with one event per row. A [`CsvImport`] says how to read
+//! it: which columns become which attributes, of which types; which attributes
+//! identify the case of a row (the case key); and which attribute orders the
+//! events of a case (the order key).
+//!
+//! Rows with the same values of the case key form one trace. Traces appear in
+//! the order of the first row of their case. Events are sorted by the order key,
+//! and events with equal values keep the order of the file.
+//!
+//! A column mapped to a key that starts with [`TRACE_PREFIX`] describes the
+//! trace, not the event: `trace:concept:name` becomes the attribute
+//! `concept:name` of the trace. Its value must be the same in every row of a
+//! trace.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::fmt;
 use std::fs::File;
 use std::path::Path;
 
+use ::csv::StringRecord;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use thiserror::Error;
 use uuid::Uuid;
 
 use super::{ImportReport, ImportResult, ImportWarning};
-use crate::log::{AttributeValue, Attributes, BuildError, Event, EventLogBuilder, Key, LogHeader};
+use crate::log::{
+    AttributeValue, Attributes, BuildError, Event, EventLog, EventLogBuilder, Key, LogHeader,
+};
 
-/// How to parse the text of a cell.
+/// The prefix of a key that describes the trace rather than the event.
+///
+/// A column mapped to `trace:concept:name`, for example, gives each trace its
+/// `concept:name`, which is where XES keeps the case id. The convention follows
+/// PM4Py, which uses the prefix `case:`.
+pub const TRACE_PREFIX: &str = "trace:";
+
+/// The type of the values in a column, which decides how a cell is parsed.
+///
+/// An empty cell gives no attribute, whatever the type. For all types except
+/// `String`, spaces around the text are ignored.
+///
+/// [`Display`](fmt::Display) describes the type for messages, such as
+/// `an integer` or `a date-time in the format %d.%m.%Y`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueKind {
+    /// Text, taken as it is.
     String,
+    /// A 64-bit signed integer.
     Int,
+    /// A 64-bit floating-point number.
     Float,
+    /// `true` or `false`.
     Bool,
+    /// A UUID.
     Id,
-    /// `None` = RFC 3339 with offset. `Some(format)` = chrono format string;
-    /// a value without an offset is taken as UTC. Always stored in UTC.
+    /// A date and time, stored in UTC.
     DateTime {
+        /// The format of the text: `None` for RFC 3339, which includes an
+        /// offset, or a `chrono` format string such as `%Y-%m-%d %H:%M:%S`. A
+        /// value parsed with a format that has no offset is taken as UTC.
         format: Option<String>,
     },
 }
 
+impl fmt::Display for ValueKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ValueKind::String => write!(f, "text"),
+            ValueKind::Int => write!(f, "an integer"),
+            ValueKind::Float => write!(f, "a floating-point number"),
+            ValueKind::Bool => write!(f, "a boolean"),
+            ValueKind::Id => write!(f, "a UUID"),
+            ValueKind::DateTime { format: None } => write!(f, "an RFC 3339 date-time"),
+            ValueKind::DateTime {
+                format: Some(format),
+            } => write!(f, "a date-time in the format {format}"),
+        }
+    }
+}
+
+/// How one column of the file becomes an attribute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnMapping {
-    /// Column name in the CSV header.
+    /// The name of the column in the header of the file.
     pub column: String,
-    /// Attribute key in the log, e.g. `concept:name`.
+    /// The key of the attribute, such as `concept:name`, or
+    /// `trace:concept:name` for an attribute of the trace.
     pub key: Key,
+    /// The type of the values in the column.
     pub kind: ValueKind,
 }
 
 impl ColumnMapping {
+    /// Creates a mapping of the column `column` to an attribute with the key
+    /// `key` and values of type `kind`.
     pub fn new(column: impl Into<String>, key: impl Into<Key>, kind: ValueKind) -> Self {
         Self {
             column: column.into(),
@@ -52,55 +105,229 @@ impl ColumnMapping {
     }
 }
 
-/// Parameters of a CSV import. Columns that are not mapped are ignored.
+/// A CSV import: how to read the file, and the reading itself.
+///
+/// Columns that are not mapped are ignored.
+///
+/// # Examples
+///
+/// ```
+/// use stezhka::io::csv::{ColumnMapping, CsvImport, ValueKind};
+///
+/// let data = "\
+/// order,activity,time
+/// A,Accept,2026-01-05T09:00:00Z
+/// A,Pay,2026-01-05T10:30:00Z
+/// B,Accept,2026-01-05T09:15:00Z
+/// ,Pay,2026-01-05T11:00:00Z
+/// ";
+/// let time = ValueKind::DateTime { format: None };
+/// let import = CsvImport {
+///     columns: vec![
+///         ColumnMapping::new("order", "trace:concept:name", ValueKind::String),
+///         ColumnMapping::new("activity", "concept:name", ValueKind::String),
+///         ColumnMapping::new("time", "time:timestamp", time),
+///     ],
+///     case_key: vec!["trace:concept:name".into()],
+///     order_key: Some("time:timestamp".into()),
+/// };
+/// let result = import.read(data.as_bytes())?;
+///
+/// assert_eq!(result.log.trace_count(), 2);
+/// assert_eq!(result.log.event_count(), 3);
+/// // The last row has no order, so it belongs to no trace.
+/// assert_eq!(result.orphans.len(), 1);
+/// # Ok::<(), stezhka::io::csv::ImportError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsvImport {
+    /// The columns to read, and the attributes they become.
     pub columns: Vec<ColumnMapping>,
-    /// Keys whose values identify the case of a row.
+    /// The keys whose values identify the case of a row. Rows with equal values
+    /// form one trace; a row that lacks one of the values is an orphan.
     pub case_key: Vec<Key>,
-    /// Key to order events within a trace; `None` = file order.
+    /// The key whose values order the events of a trace, or `None` to keep the
+    /// order of the file.
     pub order_key: Option<Key>,
 }
 
+/// The error returned when a CSV import fails.
 #[derive(Debug, Error)]
 pub enum ImportError {
+    /// The file could not be opened or read.
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// The data could not be read as CSV, for example because a row has more
+    /// fields than the header.
     #[error(transparent)]
     Csv(#[from] ::csv::Error),
+    /// A mapped column is not in the header of the file.
     #[error("column `{0}` is not in the CSV header")]
     MissingColumn(String),
+    /// Two columns are mapped to the same key.
     #[error("key `{0}` is mapped from more than one column")]
     DuplicateMappingKey(Key),
+    /// A key of the case key or the order key is not mapped from any column.
     #[error("key `{0}` is used as case or order key but no column is mapped to it")]
     UnmappedKey(Key),
+    /// The case key has no keys.
     #[error("the case key is empty")]
     EmptyCaseKey,
-    #[error("line {line}, column `{column}`: cannot parse `{value}` as {kind:?}")]
-    InvalidValue {
+    /// A column is mapped to an empty key or to the bare prefix `trace:`.
+    #[error("column `{0}` is mapped to an empty key")]
+    EmptyKey(String),
+    /// The order key describes the trace, so it has one value per trace and
+    /// cannot order the events of a trace.
+    #[error("key `{0}` describes the trace, so it cannot order the events of a trace")]
+    OrderKeyOnTrace(Key),
+    /// A column that describes the trace has different values in two rows of the
+    /// same trace.
+    #[error(
+        "line {line}, column `{column}`: trace value `{found}` differs from `{existing}` \
+         in an earlier row of the same trace"
+    )]
+    ConflictingTraceValue {
+        /// The line of the later row.
         line: u64,
+        /// The name of the column.
         column: String,
+        /// The value in the earlier row.
+        existing: String,
+        /// The value in the later row.
+        found: String,
+    },
+    /// A cell cannot be parsed as the type of its column.
+    #[error("line {line}, column `{column}`: cannot parse `{value}` as {kind}")]
+    InvalidValue {
+        /// The line of the cell.
+        line: u64,
+        /// The name of the column.
+        column: String,
+        /// The text of the cell.
         value: String,
+        /// The type of the column.
         kind: ValueKind,
     },
+    /// The log could not be built.
     #[error(transparent)]
     Build(#[from] BuildError),
 }
 
+/// One row of a case, before the case becomes a trace.
 struct Row {
     attributes: Vec<(Key, AttributeValue)>,
     order: Option<AttributeValue>,
 }
 
+/// The rows of one case, collected while the file is read.
+struct Case {
+    /// One slot per trace column, in the order of the mapping.
+    trace_values: Vec<Option<AttributeValue>>,
+    rows: Vec<Row>,
+}
+
+/// Where the mapped columns are in the file, and which role each one plays.
+/// All indices except `positions` point into [`CsvImport::columns`].
+struct Layout {
+    /// Position in a record of each mapped column, in the order of the mapping.
+    positions: Vec<usize>,
+    case: Vec<usize>,
+    order: Option<usize>,
+    trace: Vec<usize>,
+}
+
+/// Rows grouped by case, in order of first appearance, and the rows that have
+/// no case.
+#[derive(Default)]
+struct Groups {
+    cases: Vec<Case>,
+    index: HashMap<Vec<AttributeValue>, usize>,
+    orphans: Vec<Event>,
+    missing_order: usize,
+}
+
+impl Groups {
+    /// The case with this identity; a new identity starts an empty case.
+    fn case(&mut self, identity: Vec<AttributeValue>, trace_slots: usize) -> &mut Case {
+        let i = *self.index.entry(identity).or_insert_with(|| {
+            self.cases.push(Case {
+                trace_values: vec![None; trace_slots],
+                rows: Vec::new(),
+            });
+            self.cases.len() - 1
+        });
+        &mut self.cases[i]
+    }
+
+    fn report(&self) -> ImportReport {
+        let mut report = ImportReport::default();
+        if !self.orphans.is_empty() {
+            report.warnings.push(ImportWarning::Orphans {
+                total: self.orphans.len(),
+                free_events: 0,
+                no_case_value: self.orphans.len(),
+            });
+        }
+        if self.missing_order > 0 {
+            report.warnings.push(ImportWarning::MissingOrderValue {
+                count: self.missing_order,
+            });
+        }
+        report
+    }
+}
+
+/// The key of a trace column without its prefix, or `None` for an event column.
+fn trace_key(key: &str) -> Option<&str> {
+    key.strip_prefix(TRACE_PREFIX)
+}
+
 impl CsvImport {
+    /// Imports the CSV file at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImportError::Io`] if the file cannot be opened, and otherwise
+    /// the same errors as [`read`](Self::read).
     pub fn read_path(&self, path: impl AsRef<Path>) -> Result<ImportResult, ImportError> {
         self.read(File::open(path)?)
     }
 
+    /// Imports CSV data from a reader.
+    ///
+    /// The first row is the header. Every other row is parsed, put into its case
+    /// or kept as an orphan, and at the end the cases become the traces of the
+    /// log.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the parameters contradict each other, such as
+    /// [`ImportError::EmptyCaseKey`] or [`ImportError::UnmappedKey`]; if a mapped
+    /// column is not in the header ([`ImportError::MissingColumn`]); or if the
+    /// data is wrong: a cell that does not parse ([`ImportError::InvalidValue`])
+    /// or a trace column with two values in one trace
+    /// ([`ImportError::ConflictingTraceValue`]). An error in the data names the
+    /// line and the column.
     pub fn read<R: std::io::Read>(&self, reader: R) -> Result<ImportResult, ImportError> {
         self.validate()?;
         let mut csv = ::csv::Reader::from_reader(reader);
-        let header = csv.headers()?.clone();
+        let layout = self.layout(csv.headers()?)?;
+        let mut groups = Groups::default();
+        for record in csv.records() {
+            let record = record?;
+            let line = record.position().map_or(0, |p| p.line());
+            let values = self.parse_record(&layout, &record, line)?;
+            self.group(&layout, &mut groups, values, line)?;
+        }
+        let report = groups.report();
+        Ok(ImportResult {
+            log: self.build_log(&layout, groups.cases)?,
+            orphans: groups.orphans,
+            report,
+        })
+    }
+
+    fn layout(&self, header: &StringRecord) -> Result<Layout, ImportError> {
         let positions = self
             .columns
             .iter()
@@ -110,91 +337,171 @@ impl CsvImport {
                     .position(|h| h == m.column)
                     .ok_or_else(|| ImportError::MissingColumn(m.column.clone()))
             })
-            .collect::<Result<Vec<usize>, _>>()?;
+            .collect::<Result<_, _>>()?;
+        // Every case and order key is mapped from exactly one column.
+        let column_of = |key: &Key| {
+            self.columns
+                .iter()
+                .position(|m| &m.key == key)
+                .expect("checked in validate()")
+        };
+        Ok(Layout {
+            positions,
+            case: self.case_key.iter().map(column_of).collect(),
+            order: self.order_key.as_ref().map(column_of),
+            trace: (0..self.columns.len())
+                .filter(|&c| trace_key(&self.columns[c].key).is_some())
+                .collect(),
+        })
+    }
 
-        let mut cases: Vec<(Vec<AttributeValue>, Vec<Row>)> = Vec::new();
-        let mut case_index: HashMap<Vec<AttributeValue>, usize> = HashMap::new();
-        let mut orphans = Vec::new();
-        let mut missing_order = 0u32;
-
-        for record in csv.records() {
-            let record = record?;
-            let line = record.position().map_or(0, |p| p.line());
-            let mut attributes = Vec::with_capacity(self.columns.len());
-            for (mapping, &pos) in self.columns.iter().zip(&positions) {
+    /// One value per mapped column; an empty cell is an absent attribute.
+    fn parse_record(
+        &self,
+        layout: &Layout,
+        record: &StringRecord,
+        line: u64,
+    ) -> Result<Vec<Option<AttributeValue>>, ImportError> {
+        self.columns
+            .iter()
+            .zip(&layout.positions)
+            .map(|(mapping, &pos)| {
                 let text = record.get(pos).unwrap_or("");
                 if text.is_empty() {
-                    continue; // an empty cell is an absent attribute
+                    return Ok(None);
                 }
-                let value =
-                    parse(text, &mapping.kind).ok_or_else(|| ImportError::InvalidValue {
+                parse(text, &mapping.kind)
+                    .map(Some)
+                    .ok_or_else(|| ImportError::InvalidValue {
                         line,
                         column: mapping.column.clone(),
                         value: text.to_string(),
                         kind: mapping.kind.clone(),
-                    })?;
-                attributes.push((mapping.key.clone(), value));
-            }
+                    })
+            })
+            .collect()
+    }
 
-            let get = |key: &Key| attributes.iter().find(|(k, _)| k == key).map(|(_, v)| v);
-            let case: Option<Vec<AttributeValue>> =
-                self.case_key.iter().map(|k| get(k).cloned()).collect();
-            let order = self.order_key.as_ref().and_then(|k| get(k).cloned());
-
-            let Some(case) = case else {
-                let attributes = Attributes::try_from(attributes)
-                    .expect("mapping keys are unique, checked in validate()");
-                orphans.push(Event { attributes });
-                continue;
-            };
-            if self.order_key.is_some() && order.is_none() {
-                missing_order += 1;
-            }
-            let i = *case_index.entry(case.clone()).or_insert_with(|| {
-                cases.push((case, Vec::new()));
-                cases.len() - 1
-            });
-            cases[i].1.push(Row { attributes, order });
+    /// Puts a parsed row into its case, or keeps it as an orphan when a value of
+    /// the case key is missing.
+    fn group(
+        &self,
+        layout: &Layout,
+        groups: &mut Groups,
+        values: Vec<Option<AttributeValue>>,
+        line: u64,
+    ) -> Result<(), ImportError> {
+        let identity: Option<Vec<AttributeValue>> =
+            layout.case.iter().map(|&c| values[c].clone()).collect();
+        let Some(identity) = identity else {
+            groups.orphans.push(self.orphan(values));
+            return Ok(());
+        };
+        let order = layout.order.and_then(|c| values[c].clone());
+        if layout.order.is_some() && order.is_none() {
+            groups.missing_order += 1;
         }
+        let case = groups.case(identity, layout.trace.len());
+        self.merge_trace_values(layout, case, &values, line)?;
+        case.rows.push(Row {
+            attributes: self.event_attributes(values),
+            order,
+        });
+        Ok(())
+    }
 
-        let mut builder = EventLogBuilder::new(LogHeader::default());
-        for (case, mut rows) in cases {
-            if self.order_key.is_some() {
-                rows.sort_by(|a, b| order_cmp(a.order.as_ref(), b.order.as_ref())); // stable
+    /// An orphan keeps everything its row had, under the mapped keys.
+    fn orphan(&self, values: Vec<Option<AttributeValue>>) -> Event {
+        let attributes = self
+            .columns
+            .iter()
+            .zip(values)
+            .filter_map(|(m, v)| Some((m.key.clone(), v?)))
+            .collect::<Vec<_>>();
+        let attributes = Attributes::try_from(attributes)
+            .expect("mapping keys are unique, checked in validate()");
+        Event { attributes }
+    }
+
+    /// Takes the values of the trace columns of a row into its case. A value that
+    /// differs from the one an earlier row of the same trace gave is an error.
+    fn merge_trace_values(
+        &self,
+        layout: &Layout,
+        case: &mut Case,
+        values: &[Option<AttributeValue>],
+        line: u64,
+    ) -> Result<(), ImportError> {
+        for (slot, &c) in layout.trace.iter().enumerate() {
+            let Some(found) = &values[c] else { continue };
+            match &case.trace_values[slot] {
+                None => case.trace_values[slot] = Some(found.clone()),
+                Some(existing) if existing != found => {
+                    return Err(ImportError::ConflictingTraceValue {
+                        line,
+                        column: self.columns[c].column.clone(),
+                        existing: existing.to_string(),
+                        found: found.to_string(),
+                    });
+                }
+                Some(_) => {}
             }
-            let trace_attributes = self.case_key.iter().cloned().zip(case).collect();
-            builder.begin_trace(trace_attributes)?;
-            for row in rows {
+        }
+        Ok(())
+    }
+
+    /// The values of the event columns of a row, under their keys.
+    fn event_attributes(&self, values: Vec<Option<AttributeValue>>) -> Vec<(Key, AttributeValue)> {
+        self.columns
+            .iter()
+            .zip(values)
+            .filter(|(m, _)| trace_key(&m.key).is_none())
+            .filter_map(|(m, v)| Some((m.key.clone(), v?)))
+            .collect()
+    }
+
+    /// Turns the cases into traces, with the events stable-sorted by the order key.
+    fn build_log(&self, layout: &Layout, cases: Vec<Case>) -> Result<EventLog, ImportError> {
+        let mut builder = EventLogBuilder::new(LogHeader::default());
+        for mut case in cases {
+            if layout.order.is_some() {
+                // `sort_by` is stable: events with equal values keep the file order.
+                case.rows
+                    .sort_by(|a, b| order_cmp(a.order.as_ref(), b.order.as_ref()));
+            }
+            builder.begin_trace(self.trace_attributes(layout, case.trace_values))?;
+            for row in case.rows {
                 builder.push_event(row.attributes)?;
             }
             builder.end_trace()?;
         }
+        Ok(builder.build()?)
+    }
 
-        let mut report = ImportReport::default();
-        if !orphans.is_empty() {
-            report.warnings.push(ImportWarning::Orphans {
-                total: orphans.len() as u32,
-                free_events: 0,
-                no_case_value: orphans.len() as u32,
-            });
-        }
-        if missing_order > 0 {
-            report.warnings.push(ImportWarning::MissingOrderValue {
-                count: missing_order,
-            });
-        }
-
-        Ok(ImportResult {
-            log: builder.build()?,
-            orphans,
-            report,
-        })
+    /// The values of the trace columns, under their keys without the prefix.
+    fn trace_attributes(
+        &self,
+        layout: &Layout,
+        values: Vec<Option<AttributeValue>>,
+    ) -> Vec<(Key, AttributeValue)> {
+        layout
+            .trace
+            .iter()
+            .zip(values)
+            .filter_map(|(&c, v)| {
+                let key = trace_key(&self.columns[c].key).expect("a trace column");
+                Some((key.to_string(), v?))
+            })
+            .collect()
     }
 
     fn validate(&self) -> Result<(), ImportError> {
         for (i, m) in self.columns.iter().enumerate() {
             if self.columns[..i].iter().any(|o| o.key == m.key) {
                 return Err(ImportError::DuplicateMappingKey(m.key.clone()));
+            }
+            if m.key.is_empty() || trace_key(&m.key) == Some("") {
+                return Err(ImportError::EmptyKey(m.column.clone()));
             }
         }
         if self.case_key.is_empty() {
@@ -205,10 +512,16 @@ impl CsvImport {
                 return Err(ImportError::UnmappedKey(key.clone()));
             }
         }
+        if let Some(key) = &self.order_key
+            && trace_key(key).is_some()
+        {
+            return Err(ImportError::OrderKeyOnTrace(key.clone()));
+        }
         Ok(())
     }
 }
 
+/// Parses the text of a cell as a value of the given kind, or returns `None`.
 fn parse(text: &str, kind: &ValueKind) -> Option<AttributeValue> {
     Some(match kind {
         ValueKind::String => AttributeValue::String(text.to_string()),
@@ -232,8 +545,8 @@ fn parse(text: &str, kind: &ValueKind) -> Option<AttributeValue> {
     })
 }
 
-/// Order for the order key. Missing values go last; values of different kinds
-/// (which a single typed column cannot produce) are ordered by kind.
+/// Compares two values of the order key. Missing values go last; values of
+/// different kinds, which one typed column cannot produce, are ordered by kind.
 fn order_cmp(a: Option<&AttributeValue>, b: Option<&AttributeValue>) -> Ordering {
     use AttributeValue::*;
     let rank = |v: &AttributeValue| match v {
@@ -269,7 +582,7 @@ mod tests {
     fn import(order: bool) -> CsvImport {
         CsvImport {
             columns: vec![
-                ColumnMapping::new("case", "case:id", ValueKind::String),
+                ColumnMapping::new("case", "trace:concept:name", ValueKind::String),
                 ColumnMapping::new("activity", "concept:name", ValueKind::String),
                 ColumnMapping::new(
                     "time",
@@ -277,12 +590,12 @@ mod tests {
                     ValueKind::DateTime { format: None },
                 ),
             ],
-            case_key: vec!["case:id".into()],
+            case_key: vec!["trace:concept:name".into()],
             order_key: order.then(|| "time:timestamp".into()),
         }
     }
 
-    fn names(result: &ImportResult, trace: u32) -> Vec<String> {
+    fn names(result: &ImportResult, trace: usize) -> Vec<String> {
         result
             .log
             .trace_events(TraceIdx(trace))
@@ -304,7 +617,12 @@ A,a,2026-01-01T07:00:00Z
         // 10:05+02:00 = 08:05Z, which is after 07:00Z.
         assert_eq!(names(&r, 0), ["a", "b"]);
         assert_eq!(names(&r, 1), ["x"]);
-        let case = r.log.trace(TraceIdx(0)).attributes.get("case:id").unwrap();
+        let case = r
+            .log
+            .trace(TraceIdx(0))
+            .attributes
+            .get("concept:name")
+            .unwrap();
         assert_eq!(case.to_string(), "A");
     }
 
@@ -362,11 +680,13 @@ A,a,2026-01-01T07:00:00Z
     #[test]
     fn a_key_can_be_mapped_only_once() {
         let mut params = import(false);
-        params
-            .columns
-            .push(ColumnMapping::new("activity", "case:id", ValueKind::String));
+        params.columns.push(ColumnMapping::new(
+            "activity",
+            "trace:concept:name",
+            ValueKind::String,
+        ));
         let err = params.read(DATA.as_bytes()).unwrap_err();
-        assert!(matches!(err, ImportError::DuplicateMappingKey(k) if k == "case:id"));
+        assert!(matches!(err, ImportError::DuplicateMappingKey(k) if k == "trace:concept:name"));
     }
 
     #[test]
@@ -451,10 +771,10 @@ A,a,2026-01-01T07:00:00Z
         for (kind, text) in cases {
             let params = CsvImport {
                 columns: vec![
-                    ColumnMapping::new("case", "case:id", ValueKind::String),
+                    ColumnMapping::new("case", "trace:concept:name", ValueKind::String),
                     ColumnMapping::new("v", "v", kind.clone()),
                 ],
-                case_key: vec!["case:id".into()],
+                case_key: vec!["trace:concept:name".into()],
                 order_key: None,
             };
             let data = format!("case,v\nA,{text}\n");
@@ -471,12 +791,55 @@ A,a,2026-01-01T07:00:00Z
     }
 
     #[test]
+    fn invalid_value_message_names_the_place_and_the_type() {
+        let params = CsvImport {
+            columns: vec![
+                ColumnMapping::new("case", "trace:concept:name", ValueKind::String),
+                ColumnMapping::new(
+                    "when",
+                    "time:timestamp",
+                    ValueKind::DateTime {
+                        format: Some("%d.%m.%Y".into()),
+                    },
+                ),
+            ],
+            case_key: vec!["trace:concept:name".into()],
+            order_key: None,
+        };
+        let err = params
+            .read("case,when\nA,2026-01-05\n".as_bytes())
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "line 2, column `when`: cannot parse `2026-01-05` as a date-time in the format %d.%m.%Y"
+        );
+    }
+
+    #[test]
+    fn value_kinds_are_described_for_messages() {
+        let described = [
+            (ValueKind::String, "text"),
+            (ValueKind::Int, "an integer"),
+            (ValueKind::Float, "a floating-point number"),
+            (ValueKind::Bool, "a boolean"),
+            (ValueKind::Id, "a UUID"),
+            (
+                ValueKind::DateTime { format: None },
+                "an RFC 3339 date-time",
+            ),
+        ];
+        for (kind, text) in described {
+            assert_eq!(kind.to_string(), text);
+        }
+    }
+
+    #[test]
     fn empty_cell_is_an_absent_attribute() {
         let data = "case,activity,time\nA,,2026-01-01T07:00:00Z\n";
         let r = import(false).read(data.as_bytes()).unwrap();
         let (_, e) = r.log.trace_events(TraceIdx(0)).next().unwrap();
         assert_eq!(e.attributes.get("concept:name"), None);
-        assert_eq!(e.attributes.len(), 2);
+        assert_eq!(e.attributes.len(), 1); // only the time; the case went to the trace
     }
 
     #[test]
@@ -491,11 +854,11 @@ A,a,2026-01-01T07:00:00Z
     fn composite_case_key() {
         let params = CsvImport {
             columns: vec![
-                ColumnMapping::new("order", "order:id", ValueKind::Int),
-                ColumnMapping::new("item", "item:id", ValueKind::String),
+                ColumnMapping::new("order", "trace:order", ValueKind::Int),
+                ColumnMapping::new("item", "trace:item", ValueKind::String),
                 ColumnMapping::new("activity", "concept:name", ValueKind::String),
             ],
-            case_key: vec!["order:id".into(), "item:id".into()],
+            case_key: vec!["trace:order".into(), "trace:item".into()],
             order_key: None,
         };
         let data = "order,item,activity\n1,x,a\n1,y,b\n1,x,c\n2,x,d\n1,,e\n";
@@ -507,8 +870,8 @@ A,a,2026-01-01T07:00:00Z
         assert_eq!(names(&r, 1), ["b"]);
         assert_eq!(names(&r, 2), ["d"]);
         let trace = &r.log.trace(TraceIdx(1)).attributes;
-        assert_eq!(trace.get("order:id"), Some(&AttributeValue::Int(1)));
-        assert_eq!(trace.get("item:id").unwrap().to_string(), "y");
+        assert_eq!(trace.get("order"), Some(&AttributeValue::Int(1)));
+        assert_eq!(trace.get("item").unwrap().to_string(), "y");
         // A row with only part of the case key is an orphan.
         assert_eq!(r.orphans.len(), 1);
     }
@@ -544,7 +907,7 @@ A,a,2026-01-01T07:00:00Z
         let (_, e) = r.log.trace_events(TraceIdx(0)).next().unwrap();
         // Attributes follow the order of the mapping, not of the file.
         let keys: Vec<&str> = e.attributes.iter().map(|(k, _)| k).collect();
-        assert_eq!(keys, ["case:id", "concept:name", "time:timestamp"]);
+        assert_eq!(keys, ["concept:name", "time:timestamp"]);
     }
 
     #[test]
@@ -595,5 +958,105 @@ A,a,2026-01-01T07:00:00Z
             .read_path("/definitely/not/here.csv")
             .unwrap_err();
         assert!(matches!(err, ImportError::Io(_)));
+    }
+
+    fn with_region() -> CsvImport {
+        CsvImport {
+            columns: vec![
+                ColumnMapping::new("case", "trace:concept:name", ValueKind::String),
+                ColumnMapping::new("region", "trace:region", ValueKind::String),
+                ColumnMapping::new("activity", "concept:name", ValueKind::String),
+            ],
+            case_key: vec!["trace:concept:name".into()],
+            order_key: None,
+        }
+    }
+
+    #[test]
+    fn trace_columns_become_trace_attributes_and_leave_the_events() {
+        let data = "case,region,activity\nA,north,a\nA,,b\nB,south,c\n";
+        let r = with_region().read(data.as_bytes()).unwrap();
+        let trace = &r.log.trace(TraceIdx(0)).attributes;
+        let keys: Vec<&str> = trace.iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["concept:name", "region"]); // prefix removed, mapping order
+        assert_eq!(trace.get("region").unwrap().to_string(), "north");
+        for (_, e) in r.log.trace_events(TraceIdx(0)) {
+            let keys: Vec<&str> = e.attributes.iter().map(|(k, _)| k).collect();
+            assert_eq!(keys, ["concept:name"]); // the activity, nothing of the trace
+        }
+        assert_eq!(names(&r, 0), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_trace_value_may_come_from_a_later_row() {
+        let data = "case,region,activity\nA,,a\nA,north,b\n";
+        let r = with_region().read(data.as_bytes()).unwrap();
+        let region = r.log.trace(TraceIdx(0)).attributes.get("region").unwrap();
+        assert_eq!(region.to_string(), "north");
+    }
+
+    #[test]
+    fn conflicting_trace_values_are_an_error() {
+        let data = "case,region,activity\nA,north,a\nB,south,x\nA,south,b\n";
+        let err = with_region().read(data.as_bytes()).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ImportError::ConflictingTraceValue { line: 4, column, existing, found }
+                    if column == "region" && existing == "north" && found == "south"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_case_key_without_the_prefix_stays_on_the_events() {
+        let params = CsvImport {
+            columns: vec![
+                ColumnMapping::new("case", "order", ValueKind::String),
+                ColumnMapping::new("activity", "concept:name", ValueKind::String),
+            ],
+            case_key: vec!["order".into()],
+            order_key: None,
+        };
+        let r = params.read("case,activity\nA,a\nA,b\n".as_bytes()).unwrap();
+        assert_eq!(r.log.trace_count(), 1);
+        assert!(r.log.trace(TraceIdx(0)).attributes.is_empty());
+        let (_, e) = r.log.trace_events(TraceIdx(0)).next().unwrap();
+        assert_eq!(e.attributes.get("order").unwrap().to_string(), "A");
+    }
+
+    #[test]
+    fn orphans_keep_trace_columns_under_the_mapped_key() {
+        let data = "case,region,activity\n,north,a\n";
+        let r = with_region().read(data.as_bytes()).unwrap();
+        let orphan = &r.orphans[0].attributes;
+        assert_eq!(orphan.get("trace:region").unwrap().to_string(), "north");
+        assert_eq!(orphan.get("concept:name").unwrap().to_string(), "a");
+    }
+
+    #[test]
+    fn order_key_cannot_be_a_trace_attribute() {
+        let mut params = with_region();
+        params.order_key = Some("trace:region".into());
+        let err = params
+            .read("case,region,activity\n".as_bytes())
+            .unwrap_err();
+        assert!(matches!(err, ImportError::OrderKeyOnTrace(k) if k == "trace:region"));
+    }
+
+    #[test]
+    fn empty_keys_are_rejected() {
+        for key in ["", "trace:"] {
+            let mut params = with_region();
+            params.columns[1].key = key.into();
+            let err = params
+                .read("case,region,activity\n".as_bytes())
+                .unwrap_err();
+            assert!(
+                matches!(&err, ImportError::EmptyKey(c) if c == "region"),
+                "{key:?}"
+            );
+        }
     }
 }

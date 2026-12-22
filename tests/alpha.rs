@@ -7,24 +7,24 @@
 //! documented limitations of the basic algorithm: implicit places (L6),
 //! short loops (L7, L8) and non-local dependencies (L9).
 
-use process_mining::alpha::{AlphaError, discover};
-use process_mining::io::ImportResult;
-use process_mining::io::csv::{ColumnMapping, CsvImport, ValueKind};
-use process_mining::log::{AttributeValue, EventLog, EventLogBuilder, TraceIdx};
-use process_mining::petri::AcceptingPetriNet;
-use process_mining::projection::{ActivityKey, ProjectionError, ProjectionParams, SimpleLog};
+use stezhka::alpha::{AlphaError, discover};
+use stezhka::io::ImportResult;
+use stezhka::io::csv::{ColumnMapping, CsvImport, ValueKind};
+use stezhka::log::{AttributeValue, EventLog, EventLogBuilder, TraceIdx};
+use stezhka::petri::AcceptingPetriNet;
+use stezhka::projection::{ActivityKey, ProjectionError, ProjectionParams, SimpleLog};
 
 // ---------------------------------------------------------------- helpers ---
 
 fn csv_import() -> CsvImport {
     CsvImport {
         columns: vec![
-            ColumnMapping::new("case_id", "case:id", ValueKind::String),
+            ColumnMapping::new("case_id", "trace:concept:name", ValueKind::String),
             ColumnMapping::new("activity_name", "concept:name", ValueKind::String),
-            ColumnMapping::new("timestamp", "time:order", ValueKind::Int),
+            ColumnMapping::new("timestamp", "timestamp", ValueKind::Int),
         ],
-        case_key: vec!["case:id".into()],
-        order_key: Some("time:order".into()),
+        case_key: vec!["trace:concept:name".into()],
+        order_key: Some("timestamp".into()),
     }
 }
 
@@ -104,11 +104,11 @@ fn assert_net(model: &AcceptingPetriNet, places: &[Place], isolated: &str, arcs:
     assert_eq!(unconnected, isolated, "isolated transitions");
     assert_eq!(net.arcs().count(), arcs, "arcs");
 
-    let (&source, &tokens) = model.initial.0.iter().next().unwrap();
-    assert_eq!((model.initial.0.len(), tokens), (1, 1));
+    let (&source, &tokens) = model.initial_marking.0.iter().next().unwrap();
+    assert_eq!((model.initial_marking.0.len(), tokens), (1, 1));
     assert_eq!(net.preset(source).count(), 0, "source has no input");
-    let (&sink, &tokens) = model.final_.0.iter().next().unwrap();
-    assert_eq!((model.final_.0.len(), tokens), (1, 1));
+    let (&sink, &tokens) = model.final_marking.0.iter().next().unwrap();
+    assert_eq!((model.final_marking.0.len(), tokens), (1, 1));
     assert_eq!(net.postset(sink).count(), 0, "sink has no output");
 }
 
@@ -342,10 +342,9 @@ fn empty_log_is_an_error() {
 
 #[test]
 fn empty_trace_is_an_error() {
-    assert_eq!(
-        discover(&book(&[("a", 1), ("", 1)]), params()),
-        Err(AlphaError::EmptyTrace(TraceIdx(1)))
-    );
+    let result = discover(&book(&[("a", 1), ("", 1)]), params());
+    assert_eq!(result, Err(AlphaError::EmptyTrace(TraceIdx(1))));
+    assert_eq!(result.unwrap_err().to_string(), "trace 1 has no events");
 }
 
 #[test]

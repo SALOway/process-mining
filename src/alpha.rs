@@ -1,12 +1,36 @@
-//! Alpha miner (van der Aalst).
+//! The alpha miner: discovers a Petri net from the order in which activities follow
+//! each other in a log.
 //!
-//! The book defines X_L as all pairs (A, B) of non-empty activity sets where
-//! every a ∈ A is causally followed by every b ∈ B and A, B are each internally
-//! in choice (#). Enumerating all pairs of subsets is O(4^n). This
-//! implementation grows candidates instead: it starts from pairs ({a}, {b})
-//! with a → b and extends A or B one activity at a time while the pair stays
-//! valid. Validity is hereditary (every sub-pair of a valid pair is valid), so
-//! every member of X_L is reached, and the result equals the book's Y_L.
+//! The alpha algorithm looks only at which activity *directly follows* which in the
+//! traces of a log. For two activities a and b it tells three cases apart:
+//!
+//! - b sometimes comes right after a, but a never right after b: a *causes* b, so
+//!   the model gets a place from a to b;
+//! - each sometimes comes right after the other: they are *parallel*, and no place
+//!   connects them;
+//! - neither ever comes right after the other: they are in *choice*. Only
+//!   activities in choice with each other can share a place, which makes the place
+//!   a decision between them.
+//!
+//! From these relations the algorithm builds the places of a
+//! [Petri net](crate::petri): each place leads from a group of activities to a
+//! group of their successors. Every activity becomes a transition. [`discover`]
+//! runs the algorithm.
+//!
+//! The algorithm is simple and has known limits. A step repeated right after itself
+//! (a, a) and two steps that alternate (a, b, a) are not modelled correctly; a
+//! dependency between activities that never directly follow each other is lost; and
+//! some places may be redundant. Chapter 6 of the book explains the algorithm and
+//! these limits, with the formal definition in Definition 6.4; the repository walks
+//! through an example in `docs/theory/alpha-miner.md`.
+
+// The book defines the candidates X_L as all pairs (A, B) of non-empty activity
+// sets where every a ∈ A is causally followed by every b ∈ B, and A and B are
+// each internally in choice (#). Enumerating all pairs of subsets is O(4^n).
+// This implementation grows candidates instead: it starts from pairs ({a}, {b})
+// with a → b and extends A or B one activity at a time while the pair stays
+// valid. Validity is hereditary (every sub-pair of a valid pair is valid), so
+// every member of X_L is reached, and the result equals the book's Y_L.
 
 mod footprint;
 
@@ -20,23 +44,67 @@ use crate::projection::{ActivityId, ProjectionError, ProjectionParams, SimpleLog
 
 use footprint::Footprint;
 
+/// The error returned when the alpha miner cannot run on a log.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AlphaError {
+    /// The log has no traces.
     #[error("the log has no traces")]
     EmptyLog,
-    #[error("trace {0:?} has no events")]
+    /// A trace has no events; the algorithm needs at least one in every trace.
+    #[error("trace {0} has no events")]
     EmptyTrace(TraceIdx),
+    /// The activities of the events could not be determined.
     #[error(transparent)]
     Projection(#[from] ProjectionError),
 }
 
-/// A place candidate (A, B): every a ∈ A → every b ∈ B.
+/// A place candidate (A, B): every a ∈ A is causally followed by every b ∈ B.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Candidate {
     inputs: BTreeSet<ActivityId>,
     outputs: BTreeSet<ActivityId>,
 }
 
+/// Discovers a Petri net from a log with the alpha algorithm.
+///
+/// The activity of each event is given by the activity key in `params`. Every
+/// activity becomes a transition labelled with the activity. Besides the places
+/// the algorithm derives, the net has a source place, which holds the token of
+/// the initial marking, and a sink place, which holds the token of the final
+/// marking. The same log and parameters always give the same net.
+///
+/// # Errors
+///
+/// Returns [`AlphaError::EmptyLog`] if the log has no traces,
+/// [`AlphaError::EmptyTrace`] if a trace has no events, and
+/// [`AlphaError::Projection`] if the activities cannot be determined, for
+/// example because an event lacks an attribute of the activity key.
+///
+/// # Examples
+///
+/// ```
+/// use stezhka::alpha::discover;
+/// use stezhka::log::{AttributeValue, EventLogBuilder, LogHeader};
+/// use stezhka::projection::{ActivityKey, ProjectionParams};
+///
+/// let mut builder = EventLogBuilder::new(LogHeader::default());
+/// for trace in ["abd", "acd"] {
+///     builder.begin_trace(vec![])?;
+///     for activity in trace.chars() {
+///         let name = AttributeValue::String(activity.to_string());
+///         builder.push_event(vec![("concept:name".to_string(), name)])?;
+///     }
+///     builder.end_trace()?;
+/// }
+/// let log = builder.build()?;
+///
+/// let params = ProjectionParams::new(ActivityKey::new(["concept:name"]));
+/// let model = discover(&log, params)?;
+/// // The source, a → {b, c}, {b, c} → d, and the sink.
+/// assert_eq!(model.net.places().count(), 4);
+/// assert_eq!(model.net.transitions().count(), 4);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn discover(log: &EventLog, params: ProjectionParams) -> Result<AcceptingPetriNet, AlphaError> {
     let simple = SimpleLog::build(log, params)?;
     if simple.variants.is_empty() {
@@ -90,12 +158,12 @@ pub fn discover(log: &EventLog, params: ProjectionParams) -> Result<AcceptingPet
 
     Ok(AcceptingPetriNet {
         net,
-        initial: Marking::single(source),
-        final_: Marking::single(sink),
+        initial_marking: Marking::single(source),
+        final_marking: Marking::single(sink),
     })
 }
 
-/// X_L, built by growing pairs from single causal relations.
+/// Returns X_L, the place candidates, grown from single causal pairs.
 fn candidates(activities: &[ActivityId], fp: &Footprint) -> HashSet<Candidate> {
     // The book also requires a # a for every member of A and B (no self-loops).
     let self_choice = |a: ActivityId| fp.choice(a, a);
@@ -148,7 +216,7 @@ fn candidates(activities: &[ActivityId], fp: &Footprint) -> HashSet<Candidate> {
     all
 }
 
-/// Y_L: candidates not strictly contained in another candidate.
+/// Returns Y_L: the candidates that are not contained in another candidate.
 fn maximal(candidates: &HashSet<Candidate>) -> Vec<Candidate> {
     candidates
         .iter()
